@@ -1,0 +1,22 @@
+[package]
+name = "magenta-chorus"
+version = "0.1.0"
+edition = "2021"
+description = "Signed, hash-chained logs per origin, small checkpoints, and verifiable loss accounting for systems that sync over unreliable and untrusted links."
+license = "Apache-2.0"
+repository = "https://github.com/ndourc/magenta-chorus"
+readme = "README.md"
+keywords = ["offline-first", "cose", "append-only-log", "delay-tolerant", "ddil"]
+categories = ["cryptography", "network-programming", "encoding"]
+exclude = [".github/"]
+
+[dependencies]
+blake3 = "1"
+ciborium = "0.2"
+coset = "0.3"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+
+[dev-dependencies]
+rand = "0.8"
