@@ -27,17 +27,20 @@ struct Item {
     is_cp: bool,
     seq: u64,
     bytes: Vec<u8>,
+    hash: magenta_chorus::Hash,
+    /// For a checkpoint: the record hash it commits to.
+    head_hash: Option<magenta_chorus::Hash>,
     created: u64,
 }
 
 fn rec(o: &mut Origin, branch: &'static str, i: u64, t: u64) -> Item {
     let r = o.append(class_for(i), "event", format!("{branch} {i}").into_bytes(), T0 + t);
-    Item { label: format!("{branch}#{i}"), branch, is_cp: false, seq: i, bytes: r.bytes, created: t }
+    Item { label: format!("{branch}#{i}"), branch, is_cp: false, seq: i, bytes: r.bytes, hash: r.hash, head_hash: None, created: t }
 }
 
 fn cp(o: &mut Origin, branch: &'static str, t: u64) -> Item {
     let c = o.checkpoint(T0 + t);
-    Item { label: format!("checkpoint {branch}@{}", c.value.seq_head), branch, is_cp: true, seq: c.value.seq_head, bytes: c.bytes, created: t }
+    Item { label: format!("checkpoint {branch}@{}", c.value.seq_head), branch, is_cp: true, seq: c.value.seq_head, bytes: c.bytes, hash: c.hash, head_hash: Some(c.value.hash_head), created: t }
 }
 
 struct Variant {
@@ -158,6 +161,9 @@ pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
         ("arrival_ms", "max(the item's creation time, the previous arrival): items arrive in the listed order, never before they exist".into()),
         ("detected", "the ledger recorded at least one conflict".into()),
         ("unflagged_divergent_seqs", "sequence numbers with two different signed versions where no conflict names that number".into()),
+        ("held_versions", "records the ledger accepted without a conflict (outcome New), by branch".into()),
+        ("versions_kept", "every signed version the ledger holds (Ledger::versions), by branch, at each sequence number with more than one".into()),
+        ("disputed", "GapReport::disputed: held but in doubt after a conflict, not counted as received".into()),
     ];
     let mut steps = Csv::create(
         dir,
@@ -165,7 +171,7 @@ pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
         meta,
         "fork-and-restore (every delivery)",
         &params,
-        &["scenario", "variant", "step", "item", "branch", "kind", "created_ms", "arrival_ms", "outcome", "new_conflicts", "conflicts_total", "received", "head", "missing", "verified_to", "head_verified"],
+        &["scenario", "variant", "step", "item", "branch", "kind", "created_ms", "arrival_ms", "outcome", "new_conflicts", "conflicts_total", "received", "head", "missing", "verified_to", "head_verified", "disputed"],
     )?;
     let mut summary = Csv::create(
         dir,
@@ -177,6 +183,7 @@ pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
             "scenario", "variant", "description", "event_ms", "items_delivered", "detected", "first_detected_step", "first_detected_by",
             "first_detected_arrival_ms", "detection_lag_ms", "conflicts", "final_head", "final_missing", "final_verified_to",
             "held_versions", "unflagged_divergent_seqs", "made_never_delivered", "never_delivered_but_reported_missing",
+            "final_received", "final_disputed", "versions_kept", "checkpoints_kept", "never_delivered_but_disputed",
         ],
     )?;
     let key = key_for(key_seed);
@@ -203,7 +210,7 @@ pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
             steps.row(row![
                 v.scenario, v.name, k + 1, it.label, it.branch, if it.is_cp { "checkpoint" } else { "record" }, it.created, arrival,
                 outcome_text(&r), new.join(" "), rep.conflicts.len(), rep.received, opt(rep.head), rep.missing_count(), rep.verified_to,
-                rep.head_verified,
+                rep.head_verified, rep.disputed_count(),
             ])?;
         }
         let rep = ledger.report(&id);
@@ -217,6 +224,19 @@ pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
         let missing: BTreeSet<u64> = rep.missing_seqs().into_iter().collect();
         let never: Vec<&Item> = v.made.iter().filter(|i| !delivered.contains(i.bytes.as_slice())).collect();
         let never_reported: Vec<String> = never.iter().filter(|i| !i.is_cp && missing.contains(&i.seq)).map(|i| i.label.clone()).collect();
+        let disputed: BTreeSet<u64> = rep.disputed_seqs().into_iter().collect();
+        let never_disputed: Vec<String> = never.iter().filter(|i| !i.is_cp && disputed.contains(&i.seq)).map(|i| i.label.clone()).collect();
+        let branch_of: BTreeMap<magenta_chorus::Hash, &str> = v.made.iter().map(|i| (i.hash, i.branch)).collect();
+        let top = v.made.iter().map(|i| i.seq).max().unwrap_or(0);
+        let kept: Vec<String> = (1..=top)
+            .filter_map(|s| {
+                let vs = ledger.versions(&id, s);
+                (vs.len() > 1).then(|| format!("{s}:{}", vs.iter().map(|h| branch_of.get(h).copied().unwrap_or("?")).collect::<Vec<_>>().join("+")))
+            })
+            .collect();
+        let disputed_text: Vec<String> = rep.disputed.iter().map(|d| if d.from == d.to { d.from.to_string() } else { format!("{}-{}", d.from, d.to) }).collect();
+        let cp_branch: BTreeMap<(u64, magenta_chorus::Hash), &str> = v.made.iter().filter_map(|i| i.head_hash.map(|h| ((i.seq, h), i.branch))).collect();
+        let cps_kept: Vec<String> = ledger.checkpoints(&id).iter().map(|c| format!("{}@{}", cp_branch.get(&(c.seq_head, c.hash_head)).copied().unwrap_or("?"), c.seq_head)).collect();
         let mut held_text = vec![];
         let mut run: Option<(u64, u64, &str)> = None;
         for (&s, &b) in &held {
@@ -238,6 +258,7 @@ pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
             opt(first.as_ref().map(|f| f.2.saturating_sub(v.event_ms))), rep.conflicts.iter().map(conflict_label).collect::<Vec<_>>().join(" "),
             opt(rep.head), rep.missing_count(), rep.verified_to, held_text.join(" "), divergent.join(" "),
             never.iter().map(|i| i.label.clone()).collect::<Vec<_>>().join(" "), never_reported.join(" "),
+            rep.received, disputed_text.join(" "), kept.join(" "), cps_kept.join(" "), never_disputed.join(" "),
         ])?;
     }
     steps.finish()?;

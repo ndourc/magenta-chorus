@@ -5,6 +5,7 @@
 //! Writes into DIR (default eval/results/<UTC time>): drops.csv,
 //! detection.csv, fork_steps.csv, fork_summary.csv, cost_checkpoint.csv,
 //! cost_record.csv, cost_timing.csv, silence.csv, burst.csv, baseline.csv,
+//! baseline_loss.csv,
 //! and failures.csv if anything failed.
 //! Every file starts with the commit, machine and parameters. A failure in
 //! one experiment is written down and the others still run; nothing is
@@ -121,6 +122,8 @@ fn main() {
         max_block_bytes: 2_048,
         hostname: "device-17.example",
         app_name: "chorus-eval",
+        losses_together: vec![0.0, 0.10, 0.50],
+        block_copies: vec![1, 2],
     };
 
     let wanted = |name: &str| only.as_ref().is_none_or(|o| o.iter().any(|x| x == name));
@@ -133,7 +136,7 @@ fn main() {
         ("cost", Box::new(|| cost::run(&dir, &meta, &cost))),
         ("silence", Box::new(|| silence::run(&dir, &meta, &silence))),
         ("burst", Box::new(|| burst::run(&dir, &meta, &burst))),
-        ("baseline", Box::new(|| baseline::run(&dir, &meta, &baseline))),
+        ("baseline", Box::new(|| baseline::run(&dir, &meta, &baseline).and_then(|_| baseline::run_loss(&dir, &meta, &baseline)))),
     ];
     let mut timings = vec![];
     for (name, job) in &jobs {

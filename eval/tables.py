@@ -124,6 +124,12 @@ def main(folder):
                          [[r["variant"], r["description"], r["detected"], r["first_detected_by"],
                            int(r["detection_lag_ms"]) / 1000 if r["detection_lag_ms"] else "", r["conflicts"],
                            r["unflagged_divergent_seqs"], r["never_delivered_but_reported_missing"]] for r in rows]))
+        if rows and "final_disputed" in rows[0]:
+            out.append("\nWhat the receiver holds at the end. *Disputed*: held, but in doubt after a conflict, and not counted as received.\n")
+            out.append(table(["variant", "received", "disputed", "seqs with more than one signed version kept", "checkpoints kept",
+                              "never delivered, reported disputed"],
+                             [[r["variant"], r["final_received"], r["final_disputed"], r["versions_kept"], r["checkpoints_kept"],
+                               r["never_delivered_but_disputed"]] for r in rows]))
 
     if "cost_checkpoint.csv" in files:
         _, rows = read(files["cost_checkpoint.csv"])
@@ -211,6 +217,26 @@ def main(folder):
                    f"All records arrive; only proofs are lost. Seeds {m.get('param.seeds')}.\n")
         out.append(table(["scheme", "records", "proof loss", "runs", "proofs sent", "slow-path bytes", "proofs lost (mean)",
                           "records unverifiable (mean)", "records unverifiable (max)", "bytes added to the main path", "hashes per block"], body))
+
+    if "baseline_loss.csv" in files:
+        m, rows = read(files["baseline_loss.csv"])
+        g = defaultdict(list)
+        for r in rows:
+            g[(int(r["records"]), float(r["loss"]), r["scheme"], int(r["block_copies"]))].append(r)
+        body = []
+        for (n, loss, sch, copies), rs in sorted(g.items()):
+            iv = lambda k: [int(r[k]) for r in rs]
+            body.append([n, f"{loss:g}", sch if sch == "chorus" else f"{sch} x{copies}", len(rs), statistics.mean(iv("truly_dropped")),
+                         sum(iv("missing_not_named")), sum(1 for x in iv("missing_not_named") if x), max(iv("missing_not_named")),
+                         sum(iv("false_reports")), statistics.mean(iv("slow_path_bytes")), statistics.mean(iv("total_bytes")),
+                         statistics.mean(iv("received_unverifiable"))])
+        out.append("\n## Baseline with records and proofs lost together\n")
+        out.append("**RFC 5848 here is a model of its signature blocks, not a full implementation.** Records and proofs (checkpoints or block copies) "
+                   "are lost at the same rate, drawn independently; every scheme loses the same records. The model names a missing message only "
+                   f"when a received block lists its hash. Bytes are as sent. Seeds {m.get('param.seeds')}.\n")
+        out.append(table(["records", "loss", "scheme", "runs", "truly dropped (mean)", "missing not named (total)", "runs with any not named",
+                          "missing not named (max)", "false reports (total)", "slow-path bytes (mean)", "total bytes (mean)",
+                          "received but unverifiable (mean)"], body))
 
     text = "\n".join(out) + "\n"
     with open(os.path.join(folder, "tables.md"), "w", encoding="utf-8") as f:
