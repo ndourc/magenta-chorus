@@ -58,3 +58,15 @@ Where it has to change:
 - New regression tests: R3, R7, R9, R10 and C8–C10 from this benchmark, each asserting the corrected outcome.
 
 A longer-term alternative is to have checkpoints commit to a Merkle root of all record hashes (a tamper-evident log in the style of Crosby and Wallach, cited in SPEC.md). With inclusion proofs, any single record can be anchored without waiting for the chain to fill in. That changes the wire format, so it belongs in version 2, not in a fix.
+
+## What was built (2026-12-23, commit 2df4c21)
+
+Henry chose a stricter rule than point 3 above: no version wins at all, not even the one a checkpoint matches. What `Ledger` does now (SPEC.md §3.11):
+
+- **Every valid checkpoint is kept**, stale ones included, and each is compared with the record at its head whenever that record arrives. Rollbacks are caught whichever of the two checkpoints arrives first. This closes C10. C8 and C9 stay undetected: nothing in them proves a fork.
+- **Every signed version of a record is kept** (`Ledger::versions`), conflicting ones included. `Outcome::Conflict` now means "kept as evidence", not "kept out".
+- **Disputed records.** Once an origin has a conflict, every record held above the last confirmed checkpoint below the lowest conflict is disputed (`GapReport::disputed`). A checkpoint is confirmed when records 1 to its head are held and link, version by version, to its hash. Disputed records are not counted in `received`, `verified_to` or `missing_by_class`.
+
+Results (run 2026-12-23T07-59-43Z, `changes.md` lists every changed row): R3, R7, R9 and R10 end with 1–8 disputed, nothing received, and both checkpoints at 8 kept. R9 and R10 also keep both signed versions of 6, 7 and 8. The dispute reaches back to record 1 because no confirmed checkpoint lies below 6. With a checkpoint at 5 (tests/forks.rs) only 6–8 are disputed.
+
+Not done: points 1, 3 and 4 (anchoring, displacement, naming the branch), and the Merkle root. Magenta's backend (`crates/backend/src/routes/chorus.rs`) still applies the 0.1.0 rules. It is pinned to dc871cc, so nothing changes there until the pin is moved. Moving it needs the same rules in the database (all versions, all checkpoints, disputed ranges), which means a migration.
