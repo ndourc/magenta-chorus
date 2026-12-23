@@ -73,9 +73,13 @@ fn clone_variants(key: &SigningKey) -> Vec<Variant> {
     let mut b = Origin::resume(key.clone(), saved.clone());
     let b_recs: Vec<Item> = (4..=8).map(|i| rec(&mut b, "B", i, i * MIN + 30 * SEC)).collect();
     let b_cp = cp(&mut b, "B", 9 * MIN);
-    let mut b2 = Origin::resume(key.clone(), saved);
+    let mut b2 = Origin::resume(key.clone(), saved.clone());
     let b2_recs: Vec<Item> = (4..=6).map(|i| rec(&mut b2, "B", i, i * MIN + 30 * SEC)).collect();
     let b2_cp = cp(&mut b2, "B", 9 * MIN);
+    // C8-C11: B writes 4-10 and checkpoints at 11 min, so its checkpoint is ahead of A's.
+    let mut b3 = Origin::resume(key.clone(), saved);
+    let b3_recs: Vec<Item> = (4..=10).map(|i| rec(&mut b3, "B", i, i * MIN + 30 * SEC)).collect();
+    let b3_cp = cp(&mut b3, "B", 11 * MIN);
 
     let cat = |parts: &[&[Item]]| -> Vec<Item> { parts.iter().flat_map(|p| p.iter().cloned()).collect() };
     let full: Vec<Item> = cat(&[&common, &a_recs, std::slice::from_ref(&a_cp), &b_recs, std::slice::from_ref(&b_cp)]);
@@ -83,15 +87,24 @@ fn clone_variants(key: &SigningKey) -> Vec<Variant> {
     by_time.sort_by_key(|i| i.created);
     let v = |name, description, order: Vec<Item>, made: &Vec<Item>| Variant { scenario: "clone", name, description, event_ms: event, order, made: made.clone() };
     let short_made = cat(&[&common, &a_recs, std::slice::from_ref(&a_cp), &b2_recs, std::slice::from_ref(&b2_cp)]);
-    vec![
+    let mut out = vec![
         v("C1", "all of A, then all of B", full.clone(), &full),
         v("C2", "A and B interleaved by creation time", by_time, &full),
         v("C3", "B's records only, then both checkpoints", cat(&[&common, &b_recs, &[a_cp.clone(), b_cp.clone()]]), &full),
         v("C4", "only B ever reaches the receiver", cat(&[&common, &b_recs, std::slice::from_ref(&b_cp)]), &full),
         v("C5", "only the two checkpoints after the common part", cat(&[&common, &[a_cp.clone(), b_cp.clone()]]), &full),
         v("C6", "all of A; B stops at 6 and checkpoints later", cat(&[&common, &a_recs, std::slice::from_ref(&a_cp), &b2_recs, &[b2_cp]]), &short_made),
-        v("C7", "A's records, then only B's checkpoint", cat(&[&common, &a_recs, &[b_cp]]), &full),
-    ]
+        v("C7", "A's records, then only B's checkpoint", cat(&[&common, &a_recs, std::slice::from_ref(&b_cp)]), &full),
+    ];
+    let made10 = cat(&[&common, &a_recs, std::slice::from_ref(&a_cp), &b3_recs, std::slice::from_ref(&b3_cp)]);
+    let cps = [a_cp.clone(), b3_cp.clone()];
+    out.extend([
+        v("C8", "only checkpoints A@8 and B@10 after the common part, no records", cat(&[&common, &cps]), &made10),
+        v("C9", "C8, then A's linking records 4-8", cat(&[&common, &cps, &a_recs]), &made10),
+        v("C10", "C8, then B's linking records 4-10", cat(&[&common, &cps, &b3_recs]), &made10),
+        v("C11", "C8, then A's records 4-8 and B's records 4-10", cat(&[&common, &cps, &a_recs, &b3_recs]), &made10),
+    ]);
+    out
 }
 
 fn restore_variants(key: &SigningKey) -> Vec<Variant> {
@@ -137,7 +150,7 @@ fn restore_variants(key: &SigningKey) -> Vec<Variant> {
 pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
     let params = [
         ("key_seed", format!("{key_seed} (signing key from seed ^ KEY_SALT; no other randomness)")),
-        ("clone", "records 1-3 common at 1,2,3 min; copy made at 3 min 15 s; A writes 4-8 at 4..8 min and checkpoints at 8 min 45 s; B writes 4-8 at 4 min 30 s..8 min 30 s and checkpoints at 9 min (C6: B writes 4-6)".into()),
+        ("clone", "records 1-3 common at 1,2,3 min; copy made at 3 min 15 s; A writes 4-8 at 4..8 min and checkpoints at 8 min 45 s; B writes 4-8 at 4 min 30 s..8 min 30 s and checkpoints at 9 min (C6: B writes 4-6; C8-C11: B writes 4-10 to 10 min 30 s and checkpoints at 11 min)".into()),
         ("restore", "records 1-5 at 1..5 min; backup after 5; original 6-8 at 6..8 min, checkpoint at 8 min 45 s; restored at 10 min; restored writes from 6 at 11 min on, one a minute, then checkpoints 45 s after its last minute".into()),
         ("arrival_ms", "max(the item's creation time, the previous arrival): items arrive in the listed order, never before they exist".into()),
         ("detected", "the ledger recorded at least one conflict".into()),

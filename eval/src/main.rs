@@ -1,20 +1,24 @@
 //! chorus-eval: experiments on Magenta Chorus's own code, written as CSV.
 //!
-//!     cargo run --release --manifest-path eval/Cargo.toml -- [--out DIR] [--only drops,detection,fork,cost] [--quick]
+//!     cargo run --release --manifest-path eval/Cargo.toml -- [--out DIR] [--only drops,detection,fork,cost,silence,burst,baseline] [--quick]
 //!
 //! Writes into DIR (default eval/results/<UTC time>): drops.csv,
 //! detection.csv, fork_steps.csv, fork_summary.csv, cost_checkpoint.csv,
-//! cost_record.csv, cost_timing.csv, and failures.csv if anything failed.
+//! cost_record.csv, cost_timing.csv, silence.csv, burst.csv, baseline.csv,
+//! and failures.csv if anything failed.
 //! Every file starts with the commit, machine and parameters. A failure in
 //! one experiment is written down and the others still run; nothing is
 //! retried or corrected. Tables: python eval/tables.py DIR
 
+mod baseline;
+mod burst;
 mod common;
 mod cost;
 mod detection;
 mod drops;
 mod fork;
 mod out;
+mod silence;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -34,7 +38,7 @@ fn main() {
             "--only" => only = it.next().map(|s| s.split(',').map(str::to_string).collect()),
             "--quick" => quick = true,
             "-h" | "--help" => {
-                println!("chorus-eval [--out DIR] [--only drops,detection,fork,cost] [--quick]");
+                println!("chorus-eval [--out DIR] [--only drops,detection,fork,cost,silence,burst,baseline] [--quick]");
                 return;
             }
             other => {
@@ -91,14 +95,45 @@ fn main() {
         checkpoint_log: 1_000,
     };
 
+    let silence = silence::Params {
+        record_every_ms: 30_000,
+        duration_ms: 120 * MIN,
+        tail_ms: 30 * MIN,
+        intervals_min: vec![1, 5, 10],
+        delays_min: vec![0, 5],
+        seeds: seeds.clone(),
+    };
+    let burst = burst::Params {
+        sizes: if quick { vec![100, 1_000] } else { vec![100, 10_000] },
+        outages_min: vec![5, 30, 120],
+        seeds: seeds.clone(),
+        checkpoint_every: 100,
+        replay: 0.05,
+        record_every_ms: MIN,
+    };
+    let baseline = baseline::Params {
+        sizes: if quick { vec![100, 1_000] } else { vec![100, 10_000] },
+        proof_losses: vec![0.0, 0.10, 0.50],
+        seeds: seeds.clone(),
+        checkpoint_every: 100,
+        record_every_ms: MIN,
+        max_hashes: 99,
+        max_block_bytes: 2_048,
+        hostname: "device-17.example",
+        app_name: "chorus-eval",
+    };
+
     let wanted = |name: &str| only.as_ref().is_none_or(|o| o.iter().any(|x| x == name));
     let mut failures: Vec<(String, String, u128)> = vec![];
     type Job<'a> = (&'a str, Box<dyn Fn() -> std::io::Result<()> + 'a>);
-    let jobs: [Job; 4] = [
+    let jobs: [Job; 7] = [
         ("drops", Box::new(|| drops::run(&dir, &meta, &drops))),
         ("detection", Box::new(|| detection::run(&dir, &meta, &detection))),
         ("fork", Box::new(|| fork::run(&dir, &meta, 1))),
         ("cost", Box::new(|| cost::run(&dir, &meta, &cost))),
+        ("silence", Box::new(|| silence::run(&dir, &meta, &silence))),
+        ("burst", Box::new(|| burst::run(&dir, &meta, &burst))),
+        ("baseline", Box::new(|| baseline::run(&dir, &meta, &baseline))),
     ];
     let mut timings = vec![];
     for (name, job) in &jobs {

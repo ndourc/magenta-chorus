@@ -157,6 +157,61 @@ def main(folder):
                          statistics.mean(int(r["mean_ns"]) for r in rs) / 1000])
         out.append(table(["operation", "body bytes", "median", "lowest repeat median", "highest repeat median", "worst p95", "mean"], body))
 
+    if "silence.csv" in files:
+        m, rows = read(files["silence.csv"])
+        g = defaultdict(list)
+        for r in rows:
+            g[(r["checkpoints"], int(r["delivery_delay_min"]))].append(r)
+        order = lambda k: (k[0] == "none", int(k[0].split()[1]) if k[0] != "none" else 0, k[1])
+        body = []
+        for key in sorted(g, key=order):
+            rs = g[key]
+            det = [int(r["detection_delay_ms"]) / 60000 for r in rs if r["detected_ms"]]
+            body.append([key[0], key[1], len(rs), len(det), len(rs) - len(det), min(det) if det else None,
+                         statistics.median(det) if det else None, pct(det, 0.95), max(det) if det else None,
+                         sum(int(r["records_lost"]) for r in rs), sum(int(r["lost_never_named"]) for r in rs)])
+        out.append("\n## Silence\n")
+        out.append(f"Records stop arriving at a random record and never resume; checkpoints (if any) still arrive by a separate path. "
+                   f"Seeds {m.get('param.seeds')}. Detection = first gap report naming any record of the silence; minutes after the first lost record was made.\n")
+        out.append(table(["checkpoints", "delay (min)", "runs", "detected", "never detected", "min", "median", "p95", "max",
+                          "records lost", "lost records never named"], body))
+
+    if "burst.csv" in files:
+        m, rows = read(files["burst.csv"])
+        g = defaultdict(list)
+        for r in rows:
+            g[(r["checkpoint_path"], int(r["records"]), int(r["outage_min"]))].append(r)
+        body = []
+        for (path, n, om), rs in sorted(g.items()):
+            iv = lambda k: [int(r[k]) for r in rs]
+            body.append([path, n, om, len(rs), statistics.mean(iv("truly_dropped")), statistics.mean(iv("reported_missing")),
+                         sum(iv("missed")), sum(1 for x in iv("missed") if x), sum(iv("false_reports")), sum(1 for x in iv("false_reports") if x),
+                         statistics.mean(iv("checkpoints_delivered")), sum(iv("ingest_errors")), sum(iv("conflicts"))])
+        out.append("\n## Burst loss\n")
+        out.append(f"One outage per run at a random time; everything made during it is lost (checkpoints only on the relay path). Seeds {m.get('param.seeds')}.\n")
+        out.append(table(["checkpoints", "records", "outage (min)", "runs", "dropped (mean)", "reported (mean)", "missed (total)",
+                          "runs with a miss", "false (total)", "runs with a false report", "checkpoints delivered (mean)",
+                          "ingest errors", "conflicts"], body))
+
+    if "baseline.csv" in files:
+        m, rows = read(files["baseline.csv"])
+        g = defaultdict(list)
+        for r in rows:
+            g[(r["scheme"], int(r["records"]), float(r["proof_loss"]))].append(r)
+        body = []
+        for (sch, n, loss), rs in sorted(g.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][0])):
+            iv = lambda k: [int(r[k]) for r in rs]
+            hb = f"{min(iv('hashes_per_block_min'))}-{max(iv('hashes_per_block_max'))}" if rs[0]["hashes_per_block_min"] else ""
+            body.append([sch, n, f"{loss:g}", len(rs), statistics.mean(iv("proofs_sent")), statistics.mean(iv("slow_path_bytes_sent")),
+                         statistics.mean(iv("proofs_lost")), statistics.mean(iv("records_unverifiable")), max(iv("records_unverifiable")),
+                         statistics.mean(iv("main_path_bytes_added")), hb])
+        out.append("\n## Baseline: Chorus vs a model of RFC 5848\n")
+        out.append("**RFC 5848 here is a model of its signature blocks, not a full implementation** (see baseline.csv header: SHA-256 hashes in base64, "
+                   "at most 99 hashes and 2048 bytes per block, Ed25519 in place of DSA, one copy per block, no certificate blocks). "
+                   f"All records arrive; only proofs are lost. Seeds {m.get('param.seeds')}.\n")
+        out.append(table(["scheme", "records", "proof loss", "runs", "proofs sent", "slow-path bytes", "proofs lost (mean)",
+                          "records unverifiable (mean)", "records unverifiable (max)", "bytes added to the main path", "hashes per block"], body))
+
     text = "\n".join(out) + "\n"
     with open(os.path.join(folder, "tables.md"), "w", encoding="utf-8") as f:
         f.write(text)
