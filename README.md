@@ -43,7 +43,7 @@ hq.ingest_checkpoint(&checkpoint.bytes, "sms")?;
 
 let report = hq.report(&device.id());
 // report.missing, report.missing_by_class, report.verified_to,
-// report.head_verified, report.last_heard, report.conflicts
+// report.head_verified, report.last_heard, report.conflicts, report.disputed
 ```
 
 A complete program: [examples/quickstart.rs](examples/quickstart.rs) (`cargo run --example quickstart`).
@@ -53,7 +53,7 @@ A complete program: [examples/quickstart.rs](examples/quickstart.rs) (`cargo run
 | Module | Role |
 |---|---|
 | `origin` | The device side: appends records, signs checkpoints. Its state is small and serializable. |
-| `ledger` | The receiver side: verifies, slots records in by sequence number, reports gaps and conflicts. The judging rules are also exposed as plain functions (`judge_record`, `judge_checkpoint`, `gaps`) so a database-backed receiver applies exactly the same rules. |
+| `ledger` | The receiver side: verifies, slots records in by sequence number, reports gaps and conflicts. It keeps every signed version and every checkpoint, and marks records as disputed after a conflict (SPEC.md §3.11). The single-record rules are also exposed as plain functions (`judge_record`, `gaps`, `verified_to`) for a database-backed receiver; `judge_checkpoint` is the older one-checkpoint-per-origin rule. |
 | `wire` | Encoding and verification: COSE_Sign1 with Ed25519, CBOR payloads, BLAKE3 IDs. |
 | `hlc` | Hybrid logical clocks, so ordering never depends on a machine's wall clock. |
 

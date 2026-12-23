@@ -226,7 +226,7 @@ fn an_origin_signing_two_histories_is_caught() {
 }
 
 #[test]
-fn a_record_that_doesnt_link_is_kept_out() {
+fn a_record_that_doesnt_link_is_kept_as_evidence_not_received() {
     let (mut o, keys) = device(8);
     let s = emit(&mut o, 3, 3);
     // Same origin key, a record 3 that points at the wrong record 2.
@@ -235,8 +235,15 @@ fn a_record_that_doesnt_link_is_kept_out() {
     let mut ledger = Ledger::new(keys);
     ledger.ingest_record(&s.records[1].bytes, "lan").unwrap();
     assert_eq!(ledger.ingest_record(&bad3.bytes, "lan").unwrap(), Outcome::Conflict);
-    assert_eq!(ledger.ingest_record(&s.records[2].bytes, "lan").unwrap(), Outcome::New);
-    assert!(matches!(ledger.report(&o.id()).conflicts[0], Conflict::BrokenLink { seq: 3, .. }));
+    // The real record 3 is a second signed version of 3: both are kept,
+    // and neither counts as received while the conflict stands.
+    assert_eq!(ledger.ingest_record(&s.records[2].bytes, "lan").unwrap(), Outcome::Conflict);
+    let r = ledger.report(&o.id());
+    assert!(matches!(r.conflicts[0], Conflict::BrokenLink { seq: 3, .. }));
+    assert!(matches!(r.conflicts[1], Conflict::SameSeq { seq: 3, .. }));
+    assert_eq!(ledger.versions(&o.id(), 3), vec![bad3.hash, s.records[2].hash]);
+    assert_eq!(r.disputed_seqs(), vec![2, 3]);
+    assert_eq!(r.received, 0);
 }
 
 /// Scenario 4: no network at all; a USB export every 48 hours. Old exports

@@ -221,31 +221,33 @@ A checkpoint does not carry `seq_head`: it is the sum of the three class counts.
 
 ### 3.11 Receiver rules (implemented)
 
-A receiver keeps, per origin, the records it holds (by `seq`), the newest checkpoint and how it arrived, and any conflicts. Every incoming item is first verified: COSE structure, algorithm, a known key for the claimed origin, the signature, and the field rules above. Items that fail are rejected and counted against the carrier that brought them. They never enter the ledger.
+A receiver keeps, per origin, every signed version of every record it holds (by `seq`), every valid checkpoint and how it arrived, and any conflicts. Every incoming item is first verified: COSE structure, algorithm, a known key for the claimed origin, the signature, and the field rules above. Items that fail are rejected and counted against the carrier that brought them. They never enter the ledger.
 
-A verified record is then judged against its neighbours:
+A verified record is then judged against its neighbours. A record that is not a duplicate is always kept, conflict or not:
 
 | Situation | Outcome |
 |---|---|
 | Same record already held at this `seq` | Duplicate (ignored) |
 | A different record held at this `seq` | Conflict: two histories signed by one origin |
-| Record `seq − 1` held and `prev` doesn't match its ID | Conflict: broken link |
-| Record `seq + 1` held and its `prev` doesn't match this record | Conflict: broken link |
-| The held checkpoint's head is this `seq` with a different hash | Conflict: checkpoint mismatch |
-| Otherwise | New (held) |
+| No version of record `seq − 1` matches `prev` | Conflict: broken link |
+| No version of record `seq + 1` has this record as its `prev` | Conflict: broken link |
+| Any held checkpoint has its head at this `seq` with a different hash | Conflict: checkpoint mismatch |
+| Otherwise | New |
 
-A verified checkpoint is judged against the held one:
+A verified checkpoint is judged against every checkpoint held. A checkpoint that is not a duplicate is always kept, so one with a lower head is still compared with its record when that record arrives:
 
 | Situation | Outcome |
 |---|---|
-| Same head, same hash | Duplicate |
-| Same head, different hash | Conflict: checkpoints disagree |
-| Lower head, earlier HLC | Stale (ignored) |
-| Lower head, later HLC | Conflict: the origin's log rolled back |
-| A record is held at the new head with a different hash | Conflict: checkpoint mismatch |
-| Otherwise | New (replaces the held checkpoint) |
+| A held checkpoint has the same head and a different hash | Conflict: checkpoints disagree |
+| A held checkpoint has a higher head and an earlier HLC, or a lower head and a later HLC | Conflict: the origin's log rolled back |
+| No version of the record at its head matches its hash | Conflict: checkpoint mismatch |
+| Its head is lower than the highest held | Stale (kept) |
+| Same head, same hash as a held one | Duplicate |
+| Otherwise | New |
 
 Conflicts are kept, never resolved silently: each one is evidence that an origin's key misbehaved or that its state was lost and reused.
+
+A checkpoint is **confirmed** when records 1 to its head are held and link, version by version, to its hash. Once an origin has a conflict, every record held above the last confirmed checkpoint below the lowest conflict is **disputed** (from record 1 if there is none). A disputed record is held, with all its signed versions, but is not counted as received, and the chain is verified only up to the last confirmed checkpoint. Neither version wins by arriving first. A conflict's lowest point is its `seq`; for a broken link, `seq − 1` (either record may be the stranger); for a rollback, the lower head + 1.
 
 **Gap report.** From the held records and the newest checkpoint the receiver reports: the stretches of missing records, each marked *committed* when it lies within the checkpoint (those records provably exist); for each gap, the HLC of the last record before it ("missing since"); the missing records per class; `verified_to`, the highest `n` such that records 1..=n are all held and so form one valid chain; whether the chain is verified up to the checkpoint's head; when the origin was last heard from; and the conflicts. Without a checkpoint, a receiver can see gaps between the records it holds but can't know about records after the last one it received.
 
