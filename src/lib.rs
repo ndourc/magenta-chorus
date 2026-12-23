@@ -20,7 +20,7 @@ pub mod wire;
 
 pub use hlc::{Clock, Hlc};
 pub use ledger::{
-    confirms, disputed, gaps, judge_checkpoint, judge_checkpoint_versions, judge_record, judge_record_versions, settled_to, verified_to, Conflict, Gap, GapReport, HeldForCheckpoint, HeldNear,
+    agree_to, agreed_to, confirms, disputed, gaps, judge_checkpoint, judge_checkpoint_versions, judge_record, judge_record_versions, settled_to, verified_to, Conflict, Gap, GapReport, HeldForCheckpoint, HeldNear,
     Judgement, Ledger, Neighbours, Outcome, Span, Verdict,
 };
 pub use origin::{Origin, OriginState};

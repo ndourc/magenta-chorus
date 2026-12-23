@@ -209,10 +209,18 @@ fn r3_r7_r9_r10_restored_records_are_disputed_not_received() {
     for (name, order, late) in [("R3", &r3, false), ("R7", &r7, false), ("R9", &r9, true), ("R10", &r10, true)] {
         let l = deliver(&r.key, order);
         let rep = l.report(&id);
-        // No confirmed checkpoint lies below the conflicts, so everything
-        // held is in doubt: 1-8, whichever version arrived first.
-        assert_eq!(rep.disputed_seqs(), (1..=8).collect::<Vec<_>>(), "{name}");
-        assert_eq!((rep.received, rep.verified_to, rep.head_verified), (0, 0, false), "{name}");
+        if late {
+            // Both versions of 6 link to the same 5: the fork is proven to
+            // be at 6, so only 6-8 are in doubt.
+            assert_eq!(rep.disputed_seqs(), vec![6, 7, 8], "{name}");
+            assert_eq!((rep.received, rep.verified_to, rep.head_verified), (5, 5, false), "{name}");
+        } else {
+            // The original 6-8 never arrive, so where the histories part
+            // can't be told, and no confirmed checkpoint lies below the
+            // conflict: everything held is in doubt.
+            assert_eq!(rep.disputed_seqs(), (1..=8).collect::<Vec<_>>(), "{name}");
+            assert_eq!((rep.received, rep.verified_to, rep.head_verified), (0, 0, false), "{name}");
+        }
         assert!(rep.missing.is_empty(), "{name}: held, so not missing");
         assert!(rep.conflicts.iter().any(|c| matches!(c, Conflict::CheckpointsDisagree { seq: 8, .. })), "{name}: {:?}", rep.conflicts);
         // Both signed checkpoints at 8 are kept.
@@ -229,12 +237,12 @@ fn r3_r7_r9_r10_restored_records_are_disputed_not_received() {
 }
 
 #[test]
-fn a_dispute_reaches_back_only_to_the_last_confirmed_checkpoint() {
-    // As R9, but the checkpoint at 5 also arrives: 1-5 are confirmed by it,
-    // so only 6-8 are disputed.
+fn without_a_visible_fork_the_dispute_stops_at_the_last_confirmed_checkpoint() {
+    // As R3 (the fork can't be seen), but the checkpoint at 5 also arrives:
+    // 1-5 are confirmed by it, so only 6-8 are disputed.
     let r = restore();
     let id = key_id(&r.key.verifying_key());
-    let order = cat(&[&r.common, std::slice::from_ref(&r.cp5), std::slice::from_ref(&r.orig_cp), &r.restored, std::slice::from_ref(&r.restored_cp), &r.orig]);
+    let order = cat(&[&r.common, std::slice::from_ref(&r.cp5), std::slice::from_ref(&r.orig_cp), &r.restored, std::slice::from_ref(&r.restored_cp)]);
     let rep = deliver(&r.key, &order).report(&id);
     assert_eq!(rep.disputed_seqs(), vec![6, 7, 8]);
     assert_eq!((rep.received, rep.verified_to, rep.head_verified), (5, 5, false));
@@ -257,7 +265,7 @@ fn the_first_arrival_never_wins_whatever_the_order() {
             (rep.disputed_seqs(), rep.received, rep.verified_to, rep.head_verified, versions, l.checkpoints(&id).len(), rep.conflicts.is_empty())
         };
         let want = summary(&deliver(&r.key, &items));
-        assert_eq!(want.0, if with_cp5 { vec![6, 7, 8] } else { (1..=8).collect() });
+        assert_eq!(want.0, vec![6, 7, 8]);
         let mut rng = StdRng::seed_from_u64(42);
         for _ in 0..100 {
             let mut o = items.clone();
@@ -265,4 +273,38 @@ fn the_first_arrival_never_wins_whatever_the_order() {
             assert_eq!(summary(&deliver(&r.key, &o)), want, "{}", labels(&o));
         }
     }
+}
+
+#[test]
+fn a_clone_is_disputed_from_the_fork_on() {
+    // Both copies' records arrive (C11): every version of 4 links to the
+    // same 3, so 1-3 stay received and 4-10 are disputed. Before B's or A's
+    // records arrive, the fork can't be seen and everything is disputed.
+    let c = clone_after(3, 8, 10);
+    let id = key_id(&c.key.verifying_key());
+    let r = deliver(&c.key, &cat(&[&c.common, &[c.a_cp.clone(), c.b_cp.clone()], &c.b])).report(&id);
+    assert_eq!(r.disputed_seqs(), (1..=10).collect::<Vec<_>>(), "C10: A's records never arrive");
+    let r = deliver(&c.key, &cat(&[&c.common, &[c.a_cp.clone(), c.b_cp.clone()], &c.a, &c.b])).report(&id);
+    assert_eq!(r.disputed_seqs(), (4..=10).collect::<Vec<_>>());
+    assert_eq!((r.received, r.verified_to), (3, 3));
+}
+
+#[test]
+fn agree_to_walks_both_chains_down_to_where_they_meet() {
+    let c = clone_after(3, 8, 10);
+    let l = deliver(&c.key, &cat(&[&c.common, &c.a, &c.b]));
+    let id = key_id(&c.key.verifying_key());
+    let versions = |s: u64| l.versions(&id, s);
+    // Look a version's prev up by opening it again from the item list.
+    let all: Vec<&Item> = c.common.iter().chain(&c.a).chain(&c.b).collect();
+    let prev_of = |_s: u64, h: Hash| -> Option<Option<Hash>> {
+        let it = all.iter().find(|i| i.hash == h)?;
+        Some(magenta_chorus::open_record(&it.bytes, &keys(&c.key)).ok()?.value.prev)
+    };
+    let (a8, b8) = (c.a[4].hash, c.b[4].hash);
+    assert_eq!(versions(8).len(), 2);
+    assert_eq!(magenta_chorus::agree_to(8, a8, b8, prev_of), Some(3));
+    assert_eq!(magenta_chorus::agree_to(8, a8, a8, prev_of), Some(8));
+    // A chain that runs into a record nobody holds: can't tell.
+    assert_eq!(magenta_chorus::agree_to(8, a8, [9; 32], prev_of), None);
 }

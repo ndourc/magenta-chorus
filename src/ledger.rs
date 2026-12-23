@@ -17,9 +17,11 @@
 //! Every valid checkpoint is kept, not only the newest, so each one is
 //! compared with the record at its head whenever that record turns up,
 //! whatever order things arrive in. Every signed version of a record is
-//! kept too. Once there is a conflict, the records after the last confirmed
-//! checkpoint below it are *disputed*: held, both versions kept, but not
-//! counted as received, so neither version wins by arriving first.
+//! kept too. Once there is a conflict, the records after the fork are
+//! *disputed*: held, both versions kept, but not counted as received, so
+//! neither version wins by arriving first. The fork is where the two
+//! histories' hash chains provably meet; when the receiver can't see that,
+//! the dispute reaches back to the last confirmed checkpoint.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
@@ -109,10 +111,12 @@ impl Book {
     }
 
     fn settled_to(&self) -> Option<u64> {
-        let low = self.conflicts.iter().map(Conflict::lowest_seq).min()?;
         let prev_of = |s: u64, w: Hash| self.records.get(&s).and_then(|v| v.iter().find(|e| e.hash == w)).map(|e| e.prev);
-        let confirmed = self.checkpoints.range(..low).rev().find(|(head, vs)| vs.iter().any(|h| confirms(**head, h.cp.hash_head, prev_of)));
-        settled_to(&self.conflicts, confirmed.map(|(head, _)| *head))
+        let checkpoints_at = |s: u64| -> Vec<Hash> { self.checkpoints.get(&s).map(|v| v.iter().map(|h| h.cp.hash_head).collect()).unwrap_or_default() };
+        let confirmed_below = |low: u64| -> u64 {
+            self.checkpoints.range(..low).rev().find(|(head, vs)| vs.iter().any(|h| confirms(**head, h.cp.hash_head, prev_of))).map_or(0, |(head, _)| *head)
+        };
+        settled_to(&self.conflicts, |c| agreed_to(c, prev_of, checkpoints_at), confirmed_below)
     }
 }
 
@@ -158,7 +162,9 @@ pub struct GapReport {
     /// per class: [critical, normal, bulk].
     pub missing_by_class: Option<[u64; 3]>,
     /// Held, but in doubt: after a conflict, every record held above the
-    /// last confirmed checkpoint below it. All signed versions are kept.
+    /// point where the two histories provably meet (or, if that can't be
+    /// told, the last confirmed checkpoint below it). All signed versions
+    /// are kept.
     pub disputed: Vec<Span>,
     /// Records 1..=verified_to are all held, form one valid chain, and none
     /// is disputed.
@@ -406,12 +412,69 @@ pub fn confirms(head: u64, hash: Hash, prev_of: impl Fn(u64, Hash) -> Option<Opt
     head == 0 || want.is_none()
 }
 
-/// Where disputes end. None with no conflict; otherwise the head of the
-/// last confirmed checkpoint below the lowest conflict, or 0. `confirmed`
-/// lists the heads of confirmed checkpoints (any order).
-pub fn settled_to(conflicts: &[Conflict], confirmed: impl IntoIterator<Item = u64>) -> Option<u64> {
-    let low = conflicts.iter().map(Conflict::lowest_seq).min()?;
-    Some(confirmed.into_iter().filter(|h| *h < low).max().unwrap_or(0))
+/// How far two histories provably agree: given two hashes claimed for
+/// `seq`, walk both chains down through held versions until they meet.
+/// Hash chaining makes everything below the meeting point identical.
+/// None if either chain runs into a record that isn't held first.
+pub fn agree_to(seq: u64, a: Hash, b: Hash, prev_of: impl Fn(u64, Hash) -> Option<Option<Hash>>) -> Option<u64> {
+    let (mut s, mut a, mut b) = (seq, Some(a), Some(b));
+    loop {
+        if a == b {
+            return Some(s);
+        }
+        let (Some(x), Some(y)) = (a, b) else { return None };
+        if s == 0 {
+            return None;
+        }
+        a = prev_of(s, x)?;
+        b = prev_of(s, y)?;
+        s -= 1;
+    }
+}
+
+/// The hash at `to` on the chain running down from `hash` at `from`.
+fn hash_at(from: u64, hash: Hash, to: u64, prev_of: &impl Fn(u64, Hash) -> Option<Option<Hash>>) -> Option<Hash> {
+    let mut h = hash;
+    for s in (to + 1..=from).rev() {
+        h = prev_of(s, h)??;
+    }
+    Some(h)
+}
+
+/// The highest seq up to which both sides of a conflict provably agree:
+/// the record before the fork. None when the receiver can't tell (one
+/// side's records below the conflict aren't held). `checkpoints_at(seq)`
+/// gives the `hash_head` of every checkpoint held at that head.
+pub fn agreed_to(c: &Conflict, prev_of: impl Fn(u64, Hash) -> Option<Option<Hash>>, checkpoints_at: impl Fn(u64) -> Vec<Hash>) -> Option<u64> {
+    match c {
+        Conflict::SameSeq { seq, kept: a, other: b } | Conflict::CheckpointMismatch { seq, checkpoint: a, record: b } | Conflict::CheckpointsDisagree { seq, a, b } => {
+            agree_to(*seq, *a, *b, &prev_of)
+        }
+        // The two disagree about record seq - 1.
+        Conflict::BrokenLink { seq, expected_prev, found_prev } => agree_to(seq.checked_sub(1)?, *expected_prev, (*found_prev)?, &prev_of),
+        Conflict::RolledBack { from_seq, to_seq } => {
+            if *to_seq == 0 {
+                return Some(0);
+            }
+            let mut low: Option<u64> = None;
+            for hf in checkpoints_at(*from_seq) {
+                for ht in checkpoints_at(*to_seq) {
+                    let p = agree_to(*to_seq, hash_at(*from_seq, hf, *to_seq, &prev_of)?, ht, &prev_of)?;
+                    low = Some(low.map_or(p, |l| l.min(p)));
+                }
+            }
+            low
+        }
+    }
+}
+
+/// Where disputes end. None with no conflict. Otherwise, for each
+/// conflict, the point where its two histories provably meet
+/// (`agreed`, see [`agreed_to`]), or if that can't be told, the head of
+/// the last confirmed checkpoint below it (`confirmed_below(lowest_seq)`,
+/// 0 if none); the lowest of these over all conflicts.
+pub fn settled_to(conflicts: &[Conflict], agreed: impl Fn(&Conflict) -> Option<u64>, confirmed_below: impl Fn(u64) -> u64) -> Option<u64> {
+    conflicts.iter().map(|c| agreed(c).unwrap_or_else(|| confirmed_below(c.lowest_seq()))).min()
 }
 
 /// The disputed stretches: everything held above `settled`.
