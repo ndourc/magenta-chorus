@@ -135,6 +135,7 @@ fn restore_variants(key: &SigningKey) -> Vec<Variant> {
     let r5 = restored(5);
     let r0 = restored(0);
     let r3_records: Vec<Item> = r3.iter().filter(|i| !i.is_cp).cloned().collect();
+    let late: Vec<Item> = orig.clone();
     vec![
         mk("R1", "receiver had 1-8 and checkpoint 8; restored writes 6-8 and checkpoints", cat(&[&common, &orig, std::slice::from_ref(&orig_cp), &r3]), &r3),
         mk("R2", "receiver had 1-5 only (6-8 and their checkpoint never arrived); restored writes 6-8 and checkpoints", cat(&[&common, &r3]), &r3),
@@ -144,6 +145,8 @@ fn restore_variants(key: &SigningKey) -> Vec<Variant> {
         mk("R6", "receiver had 1-8 and checkpoint 8; restored writes nothing, only a checkpoint", cat(&[&common, &orig, std::slice::from_ref(&orig_cp), &r0]), &r0),
         mk("R7", "receiver had only checkpoint 8 (by a side path); then 1-5 and the restored 6-8 with its checkpoint", cat(&[std::slice::from_ref(&orig_cp), &common, &r3]), &r3),
         mk("R8", "receiver had 1-8, no checkpoint; restored records 6-8 arrive, its checkpoint never does", cat(&[&common, &orig, &r3_records]), &r3),
+        mk("R9", "R3, then the original records 6-8 arrive late", cat(&[&common, std::slice::from_ref(&orig_cp), &r3, &late]), &r3),
+        mk("R10", "R7, then the original records 6-8 arrive late", cat(&[std::slice::from_ref(&orig_cp), &common, &r3, &late]), &r3),
     ]
 }
 
@@ -151,7 +154,7 @@ pub fn run(dir: &Path, meta: &Meta, key_seed: u64) -> std::io::Result<()> {
     let params = [
         ("key_seed", format!("{key_seed} (signing key from seed ^ KEY_SALT; no other randomness)")),
         ("clone", "records 1-3 common at 1,2,3 min; copy made at 3 min 15 s; A writes 4-8 at 4..8 min and checkpoints at 8 min 45 s; B writes 4-8 at 4 min 30 s..8 min 30 s and checkpoints at 9 min (C6: B writes 4-6; C8-C11: B writes 4-10 to 10 min 30 s and checkpoints at 11 min)".into()),
-        ("restore", "records 1-5 at 1..5 min; backup after 5; original 6-8 at 6..8 min, checkpoint at 8 min 45 s; restored at 10 min; restored writes from 6 at 11 min on, one a minute, then checkpoints 45 s after its last minute".into()),
+        ("restore", "records 1-5 at 1..5 min; backup after 5; original 6-8 at 6..8 min, checkpoint at 8 min 45 s; restored at 10 min; restored writes from 6 at 11 min on, one a minute, then checkpoints 45 s after its last minute; R9/R10: the original 6-8 (same signed bytes) are delivered last".into()),
         ("arrival_ms", "max(the item's creation time, the previous arrival): items arrive in the listed order, never before they exist".into()),
         ("detected", "the ledger recorded at least one conflict".into()),
         ("unflagged_divergent_seqs", "sequence numbers with two different signed versions where no conflict names that number".into()),
