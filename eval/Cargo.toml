@@ -1,0 +1,15 @@
+[package]
+name = "chorus-eval"
+version = "0.1.0"
+edition = "2021"
+description = "Benchmarks and loss-accounting experiments for Magenta Chorus. Calls the library's own code and writes CSV files."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+magenta-chorus = { path = ".." }
+rand = "0.8"
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+
+[profile.release]
+debug = false
