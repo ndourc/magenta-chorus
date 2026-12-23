@@ -24,12 +24,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::hlc::Hlc;
 use crate::wire::{open_checkpoint, open_record, Checkpoint, Class, Hash, KeyId, Keys, WireError};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Conflict {
     /// Two different signed records for one sequence number.
@@ -108,27 +108,11 @@ impl Book {
         self.records.get(&seq).and_then(|v| v.first())
     }
 
-    /// Records 1..=head are held, linked, and end in `hash`: a checkpoint
-    /// with that head and hash is confirmed. Walks whichever versions link.
-    fn confirms(&self, head: u64, hash: Hash) -> bool {
-        let mut want = Some(hash);
-        for s in (1..=head).rev() {
-            let Some(w) = want else { return false };
-            match self.records.get(&s).and_then(|v| v.iter().find(|e| e.hash == w)) {
-                Some(e) => want = e.prev,
-                None => return false,
-            }
-        }
-        head == 0 || want.is_none()
-    }
-
-    /// With no conflict, None: nothing is in doubt. Otherwise the head of
-    /// the last confirmed checkpoint below the lowest conflict (0 if none):
-    /// everything held above it is disputed.
     fn settled_to(&self) -> Option<u64> {
         let low = self.conflicts.iter().map(Conflict::lowest_seq).min()?;
-        let confirmed = self.checkpoints.range(..low).rev().find(|(head, vs)| vs.iter().any(|h| self.confirms(**head, h.cp.hash_head)));
-        Some(confirmed.map_or(0, |(head, _)| *head))
+        let prev_of = |s: u64, w: Hash| self.records.get(&s).and_then(|v| v.iter().find(|e| e.hash == w)).map(|e| e.prev);
+        let confirmed = self.checkpoints.range(..low).rev().find(|(head, vs)| vs.iter().any(|h| confirms(**head, h.cp.hash_head, prev_of)));
+        settled_to(&self.conflicts, confirmed.map(|(head, _)| *head))
     }
 }
 
@@ -306,6 +290,136 @@ pub fn verified_to(held: &[RangeInclusive<u64>]) -> u64 {
     held.first().filter(|r| *r.start() == 1).map(|r| *r.end()).unwrap_or(0)
 }
 
+// ---- The receiver rules as plain functions (SPEC.md §3.11), used by
+// [`Ledger`] and by any database-backed receiver, so both judge alike.
+
+/// What a receiver holds around an incoming record: every version.
+#[derive(Debug, Clone, Default)]
+pub struct HeldNear<'a> {
+    /// Hashes of the versions held at the same sequence number.
+    pub same: &'a [Hash],
+    /// Hashes of the versions held at seq - 1.
+    pub before: &'a [Hash],
+    /// The `prev` of each version held at seq + 1.
+    pub after_prevs: &'a [Option<Hash>],
+    /// `hash_head` of every checkpoint held with its head at this seq.
+    pub checkpoints: &'a [Hash],
+}
+
+/// What happens to an incoming item: its outcome, the conflicts it
+/// proves, and whether to keep it (everything but a duplicate is kept).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub outcome: Outcome,
+    pub conflicts: Vec<Conflict>,
+    pub keep: bool,
+}
+
+impl Verdict {
+    fn of(conflicts: Vec<Conflict>, quiet: Outcome, keep: bool) -> Self {
+        let outcome = if conflicts.is_empty() { quiet } else { Outcome::Conflict };
+        Self { outcome, conflicts, keep }
+    }
+}
+
+/// Judges a verified record against every version held around it.
+pub fn judge_record_versions(seq: u64, hash: Hash, prev: Option<Hash>, h: &HeldNear) -> Verdict {
+    if h.same.contains(&hash) {
+        return Verdict { outcome: Outcome::Duplicate, conflicts: vec![], keep: false };
+    }
+    // Neighbours: the version that links, if any does, else the first.
+    let n = Neighbours {
+        same: h.same.first().copied(),
+        before: h.before.iter().find(|b| Some(**b) == prev).or(h.before.first()).copied(),
+        after_prev: h.after_prevs.iter().find(|p| **p == Some(hash)).or(h.after_prevs.first()).copied(),
+        checkpoint: None,
+    };
+    let mut found = vec![];
+    if let Judgement::Conflict(c) = judge_record(seq, hash, prev, &n) {
+        found.push(c);
+    }
+    for cp in h.checkpoints {
+        if *cp != hash {
+            found.push(Conflict::CheckpointMismatch { seq, checkpoint: *cp, record: hash });
+        }
+    }
+    Verdict::of(found, Outcome::New, true)
+}
+
+/// What a receiver holds that bears on an incoming checkpoint.
+#[derive(Debug, Clone, Default)]
+pub struct HeldForCheckpoint<'a> {
+    /// `hash_head` of the checkpoints held with the same head.
+    pub same_head: &'a [Hash],
+    /// The highest head held.
+    pub top_head: Option<u64>,
+    /// The highest head held above the new one with an earlier HLC.
+    pub higher_and_earlier: Option<u64>,
+    /// The lowest head held below the new one with a later HLC.
+    pub lower_and_later: Option<u64>,
+    /// Hashes of the record versions held at the new head.
+    pub at_head: &'a [Hash],
+}
+
+/// Judges a verified checkpoint against every checkpoint and record held.
+pub fn judge_checkpoint_versions(new: &Checkpoint, h: &HeldForCheckpoint) -> Verdict {
+    let mut found = vec![];
+    let duplicate = h.same_head.contains(&new.hash_head);
+    if let Some(first) = h.same_head.first().filter(|_| !duplicate) {
+        found.push(Conflict::CheckpointsDisagree { seq: new.seq_head, a: *first, b: new.hash_head });
+    }
+    // The log went backwards, whichever of the two arrives first.
+    if let Some(from) = h.higher_and_earlier {
+        found.push(Conflict::RolledBack { from_seq: from, to_seq: new.seq_head });
+    }
+    if let Some(to) = h.lower_and_later {
+        found.push(Conflict::RolledBack { from_seq: new.seq_head, to_seq: to });
+    }
+    if let Some(first) = h.at_head.first() {
+        if !duplicate && !h.at_head.contains(&new.hash_head) {
+            found.push(Conflict::CheckpointMismatch { seq: new.seq_head, checkpoint: new.hash_head, record: *first });
+        }
+    }
+    let quiet = if h.top_head.is_some_and(|t| new.seq_head < t) {
+        Outcome::Stale
+    } else if duplicate {
+        Outcome::Duplicate
+    } else {
+        Outcome::New
+    };
+    Verdict::of(found, quiet, !duplicate)
+}
+
+/// Whether records 1..=head are held and link, version by version, down
+/// from `hash`: a checkpoint with that head and hash is then confirmed.
+/// `prev_of(seq, hash)` gives the `prev` of the version held at `seq` with
+/// that hash (outer None: no such version).
+pub fn confirms(head: u64, hash: Hash, prev_of: impl Fn(u64, Hash) -> Option<Option<Hash>>) -> bool {
+    let mut want = Some(hash);
+    for s in (1..=head).rev() {
+        let Some(w) = want else { return false };
+        match prev_of(s, w) {
+            Some(p) => want = p,
+            None => return false,
+        }
+    }
+    head == 0 || want.is_none()
+}
+
+/// Where disputes end. None with no conflict; otherwise the head of the
+/// last confirmed checkpoint below the lowest conflict, or 0. `confirmed`
+/// lists the heads of confirmed checkpoints (any order).
+pub fn settled_to(conflicts: &[Conflict], confirmed: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let low = conflicts.iter().map(Conflict::lowest_seq).min()?;
+    Some(confirmed.into_iter().filter(|h| *h < low).max().unwrap_or(0))
+}
+
+/// The disputed stretches: everything held above `settled`.
+pub fn disputed(held: &[RangeInclusive<u64>], settled: Option<u64>) -> Vec<Span> {
+    let Some(c) = settled else { return vec![] };
+    held.iter().filter(|r| *r.end() > c).map(|r| Span { from: (*r.start()).max(c + 1), to: *r.end() }).collect()
+}
+
 pub struct Ledger<K: Keys> {
     keys: K,
     books: BTreeMap<KeyId, Book>,
@@ -344,30 +458,19 @@ impl<K: Keys> Ledger<K> {
         let rec = r.value;
         let book = self.books.entry(rec.origin).or_default();
         book.heard(rec.hlc);
-        let same = book.records.get(&rec.seq);
-        if same.is_some_and(|v| v.iter().any(|e| e.hash == r.hash)) {
-            return Ok(Outcome::Duplicate);
+        let hashes = |s: Option<u64>| -> Vec<Hash> { s.and_then(|s| book.records.get(&s)).map(|v| v.iter().map(|e| e.hash).collect()).unwrap_or_default() };
+        let same = hashes(Some(rec.seq));
+        let before = hashes(rec.seq.checked_sub(1));
+        let after_prevs: Vec<Option<Hash>> = book.records.get(&(rec.seq + 1)).map(|v| v.iter().map(|e| e.prev).collect()).unwrap_or_default();
+        let checkpoints: Vec<Hash> = book.checkpoints.get(&rec.seq).map(|v| v.iter().map(|h| h.cp.hash_head).collect()).unwrap_or_default();
+        let v = judge_record_versions(rec.seq, r.hash, rec.prev, &HeldNear { same: &same, before: &before, after_prevs: &after_prevs, checkpoints: &checkpoints });
+        if v.keep {
+            book.records.entry(rec.seq).or_default().push(Entry { hash: r.hash, prev: rec.prev, class: rec.class, hlc: rec.hlc });
         }
-        // Neighbours: the version that links, if any does, else the first.
-        let before = rec.seq.checked_sub(1).and_then(|s| book.records.get(&s)).map(|v| v.iter().find(|e| Some(e.hash) == rec.prev).unwrap_or(&v[0]).hash);
-        let after_prev = book.records.get(&(rec.seq + 1)).map(|v| v.iter().find(|e| e.prev == Some(r.hash)).unwrap_or(&v[0]).prev);
-        let n = Neighbours { same: same.map(|v| v[0].hash), before, after_prev, checkpoint: None };
-        let mut found = vec![];
-        if let Judgement::Conflict(c) = judge_record(rec.seq, r.hash, rec.prev, &n) {
-            found.push(c);
-        }
-        // Every checkpoint with this head, however old.
-        for h in book.checkpoints.get(&rec.seq).into_iter().flatten() {
-            if h.cp.hash_head != r.hash {
-                found.push(Conflict::CheckpointMismatch { seq: rec.seq, checkpoint: h.cp.hash_head, record: r.hash });
-            }
-        }
-        book.records.entry(rec.seq).or_default().push(Entry { hash: r.hash, prev: rec.prev, class: rec.class, hlc: rec.hlc });
-        let out = if found.is_empty() { Outcome::New } else { Outcome::Conflict };
-        for c in found {
+        for c in v.conflicts {
             book.note(c);
         }
-        Ok(out)
+        Ok(v.outcome)
     }
 
     pub fn ingest_checkpoint(&mut self, bytes: &[u8], via: &str) -> Result<Outcome, WireError> {
@@ -377,44 +480,23 @@ impl<K: Keys> Ledger<K> {
         };
         let book = self.books.entry(c.origin).or_default();
         book.heard(c.hlc);
-        let mut found = vec![];
-        let same_head = book.checkpoints.get(&c.seq_head);
-        let duplicate = same_head.is_some_and(|v| v.iter().any(|h| h.cp.hash_head == c.hash_head));
-        if let Some(v) = same_head.filter(|_| !duplicate) {
-            found.push(Conflict::CheckpointsDisagree { seq: c.seq_head, a: v[0].cp.hash_head, b: c.hash_head });
-        }
-        // The log went backwards: a lower head signed later than a higher one,
-        // whichever of the two arrives first.
-        if let Some((&from, _)) = book.checkpoints.range(c.seq_head + 1..).rev().find(|(_, v)| v.iter().any(|h| h.cp.hlc < c.hlc)) {
-            found.push(Conflict::RolledBack { from_seq: from, to_seq: c.seq_head });
-        }
-        if let Some((&to, _)) = book.checkpoints.range(..c.seq_head).find(|(_, v)| v.iter().any(|h| h.cp.hlc > c.hlc)) {
-            found.push(Conflict::RolledBack { from_seq: c.seq_head, to_seq: to });
-        }
-        if !duplicate {
-            if let Some(v) = book.records.get(&c.seq_head) {
-                if !v.iter().any(|e| e.hash == c.hash_head) {
-                    found.push(Conflict::CheckpointMismatch { seq: c.seq_head, checkpoint: c.hash_head, record: v[0].hash });
-                }
-            }
-        }
-        let older = book.checkpoints.keys().next_back().is_some_and(|&top| c.seq_head < top);
-        let out = if !found.is_empty() {
-            Outcome::Conflict
-        } else if older {
-            Outcome::Stale
-        } else if duplicate {
-            Outcome::Duplicate
-        } else {
-            Outcome::New
+        let same_head: Vec<Hash> = book.checkpoints.get(&c.seq_head).map(|v| v.iter().map(|h| h.cp.hash_head).collect()).unwrap_or_default();
+        let at_head: Vec<Hash> = book.records.get(&c.seq_head).map(|v| v.iter().map(|e| e.hash).collect()).unwrap_or_default();
+        let held = HeldForCheckpoint {
+            same_head: &same_head,
+            top_head: book.checkpoints.keys().next_back().copied(),
+            higher_and_earlier: book.checkpoints.range(c.seq_head + 1..).rev().find(|(_, v)| v.iter().any(|h| h.cp.hlc < c.hlc)).map(|(s, _)| *s),
+            lower_and_later: book.checkpoints.range(..c.seq_head).find(|(_, v)| v.iter().any(|h| h.cp.hlc > c.hlc)).map(|(s, _)| *s),
+            at_head: &at_head,
         };
-        if !duplicate {
+        let v = judge_checkpoint_versions(&c, &held);
+        if v.keep {
             book.checkpoints.entry(c.seq_head).or_default().push(HeldCheckpoint { cp: c, via: via.to_string() });
         }
-        for x in found {
+        for x in v.conflicts {
             book.note(x);
         }
-        Ok(out)
+        Ok(v.outcome)
     }
 
     /// The stretches of records held for an origin: what a peer sends to
@@ -450,15 +532,7 @@ impl<K: Keys> Ledger<K> {
         let held = self.held(origin);
         let missing = gaps(&held, head, |s| book.first(s).map(|e| e.hlc));
         let settled = book.settled_to();
-        let mut disputed: Vec<Span> = vec![];
-        if let Some(c) = settled {
-            for &s in book.records.range(c + 1..).map(|(s, _)| s) {
-                match disputed.last_mut() {
-                    Some(d) if d.to + 1 == s => d.to = s,
-                    _ => disputed.push(Span { from: s, to: s }),
-                }
-            }
-        }
+        let disputed = disputed(&held, settled);
         let n_disputed: u64 = disputed.iter().map(|d| d.to - d.from + 1).sum();
         let verified_to = verified_to(&held).min(settled.unwrap_or(u64::MAX));
         let head_verified = match cp {

@@ -116,7 +116,7 @@ Every origin periodically emits a **checkpoint**: a tiny signed statement of its
 checkpoint = Sign(origin_key, { origin, seq_head, hash_head, hlc, count_by_class })
 ```
 
-- It fits in a single SMS: the implementation's checkpoint is 135 bytes for a log of 1,000 records and at most 140 bytes at 100,000 (§3.10).
+- It fits in a single SMS: the implementation's checkpoint is 135 bytes for a log of 1,000 records and at most 140 bytes at 100,000 (§3.10). Past a few hundred thousand records it grows by a byte or two (142 bytes at 1,000,000, measured by chorus-eval), still inside a 160-character text SMS but over 140 bytes of binary.
 - It is sent with **critical** priority over the cheapest available path, separately from the records themselves.
 - When HQ holds a checkpoint `(seq_head = n, hash_head = h)` for an origin, it knows:
   - exactly which sequence numbers it has and which it's missing (the **gap set**);

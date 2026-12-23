@@ -17,7 +17,7 @@
 //! kind). A checkpoint's head is the sum of its class counts, so it isn't
 //! sent twice. `hlc` is the packed clock (48 bits of milliseconds, 16 of
 //! counter). With these, a checkpoint of a log of 100,000 records is at
-//! most 140 bytes: one SMS. `origin` is an 8-byte key ID (the first 8 bytes of BLAKE3 of the public
+//! most 140 bytes up to 100,000 records: one SMS (142 at 1,000,000). `origin` is an 8-byte key ID (the first 8 bytes of BLAKE3 of the public
 //! key), `prev` and `hash_head` are BLAKE3 hashes of whole signed records,
 //! and `prev` is null only for seq 1. A record's identity is the BLAKE3
 //! hash of its COSE bytes, so a duplicate is the same 32 bytes.

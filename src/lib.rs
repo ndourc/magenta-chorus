@@ -19,7 +19,10 @@ pub mod origin;
 pub mod wire;
 
 pub use hlc::{Clock, Hlc};
-pub use ledger::{gaps, judge_checkpoint, judge_record, verified_to, Conflict, Gap, GapReport, Judgement, Ledger, Neighbours, Outcome, Span};
+pub use ledger::{
+    confirms, disputed, gaps, judge_checkpoint, judge_checkpoint_versions, judge_record, judge_record_versions, settled_to, verified_to, Conflict, Gap, GapReport, HeldForCheckpoint, HeldNear,
+    Judgement, Ledger, Neighbours, Outcome, Span, Verdict,
+};
 pub use origin::{Origin, OriginState};
 pub use wire::{hash, key_id, open_checkpoint, open_record, Checkpoint, Class, Hash, KeyId, Keys, Record, Signed, WireError};
 

@@ -53,11 +53,11 @@ A complete program: [examples/quickstart.rs](examples/quickstart.rs) (`cargo run
 | Module | Role |
 |---|---|
 | `origin` | The device side: appends records, signs checkpoints. Its state is small and serializable. |
-| `ledger` | The receiver side: verifies, slots records in by sequence number, reports gaps and conflicts. It keeps every signed version and every checkpoint, and marks records as disputed after a conflict (SPEC.md §3.11). The single-record rules are also exposed as plain functions (`judge_record`, `gaps`, `verified_to`) for a database-backed receiver; `judge_checkpoint` is the older one-checkpoint-per-origin rule. |
+| `ledger` | The receiver side: verifies, slots records in by sequence number, reports gaps and conflicts. It keeps every signed version and every checkpoint, and marks records as disputed after a conflict (SPEC.md §3.11). The same rules are exposed as plain functions (`judge_record_versions`, `judge_checkpoint_versions`, `confirms`, `settled_to`, `disputed`, `gaps`, `verified_to`) so a database-backed receiver judges exactly as the `Ledger` does. `judge_record` and `judge_checkpoint` are the older one-version, one-checkpoint rules. |
 | `wire` | Encoding and verification: COSE_Sign1 with Ed25519, CBOR payloads, BLAKE3 IDs. |
 | `hlc` | Hybrid logical clocks, so ordering never depends on a machine's wall clock. |
 
-Standard parts only: CBOR (RFC 8949), COSE (RFC 9052), Ed25519, BLAKE3. No custom serialization. A checkpoint is 135 bytes for a log of 1,000 records and at most 140 bytes at 100,000.
+Standard parts only: CBOR (RFC 8949), COSE (RFC 9052), Ed25519, BLAKE3. No custom serialization. A checkpoint is 135 bytes for a log of 1,000 records, at most 140 bytes (one SMS) at 100,000, and 142 bytes at 1,000,000.
 
 ## Tests
 
